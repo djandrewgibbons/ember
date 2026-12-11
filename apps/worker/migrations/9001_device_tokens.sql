@@ -1,3 +1,6 @@
+-- Numbered from 9001, as dxnd's own migrations are, so Ember's next number is never taken twice. This one
+-- was 0100_device_tokens.sql until Ember's own 0100 arrived, so a database that ran it under that name runs
+-- it once more under this one, which changes nothing: every statement only creates what is missing.
 -- The ircX apps' devices, kept by the Workspace (scope "workspace" in src/migrations.ts): each APNs device
 -- token someone saved, apart from browsers' push subscriptions, whose keys and push services it has none
 -- of. A token belongs to one device, so to one person at a time: saving it again, as anyone, moves it.
