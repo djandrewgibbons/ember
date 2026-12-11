@@ -98,7 +98,7 @@ import threadFollows from "../migrations/0097_thread_follows.sql";
 import roomEventThreads from "../migrations/0098_room_event_threads.sql";
 import replyTimes from "../migrations/0099_reply_times.sql";
 import avatarInvertDark from "../migrations/0100_avatar_invert_dark.sql";
-import deviceTokens from "../migrations/0100_device_tokens.sql";
+import deviceTokens from "../migrations/9001_device_tokens.sql";
 import searchIndex from "../search-migrations/0001_search_index.sql";
 import searchResults from "../search-migrations/0002_search_results.sql";
 import searchFilters from "../search-migrations/0003_search_filters.sql";
@@ -227,7 +227,9 @@ export const MIGRATIONS: Migration[] = [
   { name: "0098_room_event_threads.sql", scope: "room", sql: roomEventThreads },
   { name: "0099_reply_times.sql", scope: "room", sql: replyTimes },
   { name: "0100_avatar_invert_dark.sql", scope: "workspace", sql: avatarInvertDark },
-  { name: "0100_device_tokens.sql", scope: "workspace", sql: deviceTokens },
+  // dxnd's own migrations are numbered from 9001, apart from Ember's, whose next number would otherwise
+  // be taken twice, as 0100 was. Ember's go above this line and dxnd's stay last.
+  { name: "9001_device_tokens.sql", scope: "workspace", sql: deviceTokens },
 ];
 
 /**
