@@ -862,6 +862,29 @@ pushed what the same person's browsers are, with the same rules, from the same r
 an outgoing request, which counts toward the same 50 on the Free plan. A device APNs says is gone,
 or whose token it refuses, is forgotten.
 
+An Ember without the apps' APNs key pushes through one that has it, a relay, so the key stays with
+whoever owns the apps. The relay's owner gives each Ember a key of its own, for the address the apps
+know that Ember by, in `APNS_RELAY_KEYS`, a JSON object from each origin, in lower case with nothing
+after it, to its key, 64 hexadecimal digits:
+
+```sh
+openssl rand -hex 32
+pnpm exec wrangler secret put APNS_RELAY_KEYS   # {"https://chat.example.com":"<the key>"}
+```
+
+The Ember that pushes through it sets none of the four settings above, and the relay's address and
+its key instead:
+
+```sh
+pnpm exec wrangler secret put APNS_RELAY_URL    # https://irc.dxnd.ai
+pnpm exec wrangler secret put APNS_RELAY_KEY
+```
+
+Native push is then on there as with a key of its own. Each push goes to the relay
+(`POST /push-relay`), which writes it and sends it to APNs, so what a push says passes through
+the relay, which keeps and logs none of it. A key sends only pushes that name its own origin, since
+the apps open the server a push names; taking an origin out of `APNS_RELAY_KEYS` stops its pushes.
+
 ### Files
 
 The files people upload go to an R2 bucket, bound as `FILES` in `wrangler.jsonc` and
