@@ -26,6 +26,11 @@ EMBER_SETUP_PASSWORD=
 # APNS_TEAM_ID=
 # APNS_PRIVATE_KEY=
 # APNS_TOPIC=
+# Or none of those four, and an Ember that has the apps' key to push through, with the key it gave:
+# APNS_RELAY_URL=
+# APNS_RELAY_KEY=
+# The Embers this one relays for, with its own APNs key: {"https://chat.example.com":"<openssl rand -hex 32>"}
+# APNS_RELAY_KEYS=
 # A Memberful custom app's keys, with which an administrator can let a Memberful site's members sign
 # in, in place of any given in Set up Memberful, which asks for them all in Membership: the site's
 # address, such as https://example.memberful.com, and the app's OAuth identifier and client secret.

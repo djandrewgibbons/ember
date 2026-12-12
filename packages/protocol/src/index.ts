@@ -188,9 +188,16 @@ export {
   MAX_DEVICE_ORIGIN_LENGTH,
   MAX_DEVICE_TOKEN_LENGTH,
   MAX_DEVICE_TOKENS,
+  MAX_RELAYED_BODY_LENGTH,
+  MAX_RELAYED_ID_LENGTH,
+  MAX_RELAYED_PATH_LENGTH,
+  MAX_RELAYED_TITLE_LENGTH,
   MIN_DEVICE_TOKEN_LENGTH,
   parseDeviceInput,
   parseDeviceTokenSave,
+  isOrigin,
+  parseRelayedPush,
+  PUSH_RELAY_PATH,
   parseNotificationsPause,
   parsePushSubscription,
   signOutEndpointOf,
@@ -198,6 +205,8 @@ export {
   type DeviceInput,
   type DevicePlatform,
   type DevicePushData,
+  type RelayedPush,
+  type RelayRefusal,
   type DeviceTokens,
   type DeviceTokenSave,
   type NotificationsPause,
@@ -1433,7 +1442,8 @@ export interface Bootstrap {
   vapidPublicKey: string | null;
   /**
    * Whether this deployment pushes to the ircX apps' devices through APNs (`/api/device-tokens`): while
-   * APNS_KEY_ID, APNS_TEAM_ID, APNS_PRIVATE_KEY and APNS_TOPIC are set and the key reads.
+   * APNS_KEY_ID, APNS_TEAM_ID, APNS_PRIVATE_KEY and APNS_TOPIC are set and the key reads, or it has none
+   * of them and names a relay that has the key (APNS_RELAY_URL, APNS_RELAY_KEY).
    */
   apnsPush: boolean;
   /** Whether Sign in with SSO can end in the ircX apps themselves (`NATIVE_SIGN_IN_PARAM`), which an Ember without it leaves out. */

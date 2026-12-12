@@ -217,6 +217,71 @@ export function parseDeviceTokenSave(data: unknown): DeviceTokenSave | string {
   };
 }
 
+// The push relay: an Ember that holds the ircX apps' APNs key sends pushes for Embers that don't, each of
+// which it gave a key of its own, so the APNs key stays with whoever owns the apps.
+
+/** Outside `/api`, whose writes come only from the app's own pages: this one comes from another Ember, with a key. */
+export const PUSH_RELAY_PATH = "/push-relay";
+
+/** The longest title and text a relayed push carries, in characters, as a push's own limits have them in bytes. */
+export const MAX_RELAYED_TITLE_LENGTH = 256;
+export const MAX_RELAYED_BODY_LENGTH = 3072;
+/** The longest page a relayed push opens, and the longest id it names. */
+export const MAX_RELAYED_PATH_LENGTH = 2048;
+export const MAX_RELAYED_ID_LENGTH = 200;
+
+/**
+ * What `POST /push-relay` takes, with the sending Ember's relay key as its bearer token: the device's
+ * APNs token and the environment it was issued for, what the push shows, what it carries back to the app,
+ * and until when APNs keeps it for a device that's away, in seconds since the epoch. The relay writes the
+ * push itself, so a sender chooses nothing else about it, and sends only for the origin its key is for.
+ */
+export interface RelayedPush {
+  token: string;
+  environment: DeviceEnvironment;
+  title: string;
+  body: string;
+  data: DevicePushData;
+  expiration: number;
+}
+
+/** What the relay answers a push it didn't send: why, as APNs or the relay itself says it. */
+export interface RelayRefusal {
+  reason: string;
+}
+
+/**
+ * Parses what `POST /push-relay` takes. Returns why it's refused instead: the token and environment
+ * are as `/api/device-tokens` takes them, the title and text are text within their lengths, the data's
+ * origin is an http or https URL's origin, its path starts with a slash, a message or the message it
+ * replies to comes with its room, and the expiration is a whole number of seconds.
+ */
+export function parseRelayedPush(data: unknown): RelayedPush | string {
+  const record = (value: unknown) => (typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {});
+  const { token, environment, title, body, data: carried, expiration } = record(data);
+  const { origin, path, roomId, messageId, parentId } = record(carried);
+  const isId = (value: unknown): value is string => typeof value === "string" && value.length > 0 && value.length <= MAX_RELAYED_ID_LENGTH;
+  if (typeof token !== "string" || !/^[0-9a-fA-F]+$/.test(token) || token.length < MIN_DEVICE_TOKEN_LENGTH || token.length > MAX_DEVICE_TOKEN_LENGTH) {
+    return `A device token is ${MIN_DEVICE_TOKEN_LENGTH} to ${MAX_DEVICE_TOKEN_LENGTH} hexadecimal digits`;
+  }
+  if (!DEVICE_ENVIRONMENTS.includes(environment as DeviceEnvironment)) return `Environment must be one of ${DEVICE_ENVIRONMENTS.join(", ")}`;
+  if (typeof title !== "string" || title.length > MAX_RELAYED_TITLE_LENGTH) return `A title is text of up to ${MAX_RELAYED_TITLE_LENGTH} characters`;
+  if (typeof body !== "string" || body.length > MAX_RELAYED_BODY_LENGTH) return `A push's text can't be longer than ${MAX_RELAYED_BODY_LENGTH} characters`;
+  if (typeof origin !== "string" || origin.length > MAX_DEVICE_ORIGIN_LENGTH || !isOrigin(origin)) return "Origin must be an http or https origin";
+  if (typeof path !== "string" || !path.startsWith("/") || path.length > MAX_RELAYED_PATH_LENGTH) return "Path must be a page's path";
+  if ([roomId, messageId, parentId].some((id) => id !== undefined && !isId(id))) return `An id is text of up to ${MAX_RELAYED_ID_LENGTH} characters`;
+  if (roomId === undefined && (messageId !== undefined || parentId !== undefined)) return "A message comes with its room";
+  if (typeof expiration !== "number" || !Number.isSafeInteger(expiration) || expiration <= 0) return "Expiration must be a time in seconds since the epoch";
+  return {
+    token: token.toLowerCase(),
+    environment: environment as DeviceEnvironment,
+    title,
+    body,
+    data: { origin, path, ...(isId(roomId) && { roomId }), ...(isId(messageId) && { messageId }), ...(isId(parentId) && { parentId }) },
+    expiration,
+  };
+}
+
 /**
  * What `PUT /api/device-tokens/:id/input` takes from an ircX Mac app: when the Mac last had keyboard or
  * mouse input, in milliseconds since the epoch, which decides whether a push goes to it or to the phone.
@@ -236,4 +301,4 @@ export function parseDeviceInput(data: unknown): DeviceInput | string {
  * Whether `text` is an http or https URL's origin as a browser writes it: the scheme, a lower-case host
  * name or a bracketed IPv6 address, and a port, if any, with nothing after.
  */
-const isOrigin = (text: string) => /^https?:\/\/(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])(?::\d{1,5})?$/.test(text);
+export const isOrigin = (text: string) => /^https?:\/\/(?:[a-z0-9-]+(?:\.[a-z0-9-]+)*|\[[0-9a-f:.]+\])(?::\d{1,5})?$/.test(text);

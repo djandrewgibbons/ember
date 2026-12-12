@@ -36,6 +36,7 @@ import {
   PASSWORD_RESET_CODE_WRONG,
   PASSWORD_RESETS_LIMITED,
   PASSWORD_WITH_MEMBERFUL,
+  PUSH_RELAY_PATH,
   isPasswordTooLong,
   isReservedName,
   isRoomId,
@@ -236,6 +237,7 @@ import { askForPasswordReset, passwordResetPage, resetPasswordWithCode } from ".
 import { DUMMY_DIGEST, passwordHasher } from "./passwords";
 import { apns } from "./push/apns";
 import { deleteDeviceToken, listDeviceTokens, noteDeviceInput, saveDeviceToken, sendTestDeviceNotification } from "./push/device-tokens";
+import { relayPush } from "./push/relay";
 import { webPush } from "./push/keys";
 import { deletePushSubscription, listPushSubscriptions, savePushSubscription, sendTestNotification } from "./push/subscriptions";
 import { showQrCode } from "./qr-code";
@@ -2006,6 +2008,8 @@ function apiAction(request: Request, env: Env, pathname: string): (() => Respons
   if (deviceInput && request.method === "PUT") return () => noteDeviceInput(request, env, deviceInput[1]!);
   const testDeviceNotification = pathname.match(/^\/api\/device-tokens\/([^/]+)\/test-notifications$/);
   if (testDeviceNotification && request.method === "POST") return () => sendTestDeviceNotification(request, env, testDeviceNotification[1]!);
+
+  if (pathname === PUSH_RELAY_PATH && request.method === "POST") return () => relayPush(request, env);
 
   const socket = pathname.match(/^\/api\/rooms\/([^/]+)\/socket$/);
   if (socket) {

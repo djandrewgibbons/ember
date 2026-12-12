@@ -1,4 +1,4 @@
-import type { DevicePushData } from "@ember/protocol";
+import { PUSH_RELAY_PATH, type DevicePushData, type RelayedPush } from "@ember/protocol";
 import { eachAtMost, PUSHES_AT_ONCE } from "../at-once";
 import { fromBase64, toBase64url } from "../encoding";
 import type { Env } from "../env";
@@ -9,11 +9,14 @@ import { jsonBytes, truncated, type PushPayload } from "./payload";
 // from the deployment's APNs key (token-based provider authentication), sent to the host the device's
 // token was issued by, a few at a time, once it's checked again that it may still go. Nothing is retried
 // but a push whose token APNs says has expired, once. A device APNs says is gone is forgotten, and any
-// other failure is logged.
+// other failure is logged. A deployment without the apps' APNs key sends each push to an Ember that has
+// it instead, the relay (relay.ts), which answers as APNs would.
 
 /** Why native push is off. */
 export const APNS_SETTINGS_MISSING = "APNS_KEY_ID, APNS_TEAM_ID, APNS_PRIVATE_KEY and APNS_TOPIC aren't all set";
 export const INVALID_APNS_KEY = "APNS_PRIVATE_KEY isn't a P-256 private key in PKCS #8";
+export const APNS_RELAY_SETTINGS_MISSING = "APNS_RELAY_URL and APNS_RELAY_KEY aren't both set";
+export const INVALID_APNS_RELAY_URL = "APNS_RELAY_URL isn't an https address";
 
 /** APNs's hosts, by the environment a device's token was issued for. */
 export const APNS_HOSTS = { development: "api.sandbox.push.apple.com", production: "api.push.apple.com" } as const;
@@ -28,7 +31,7 @@ export const MAX_APNS_PAYLOAD_BYTES = 4096;
 export const PROVIDER_TOKEN_SECONDS = 50 * 60;
 
 /** How long APNs keeps a message's push for a device that's away: four weeks, as Web Push's push services do. */
-const MESSAGE_TTL_SECONDS = 4 * 7 * 24 * 60 * 60;
+export const MESSAGE_TTL_SECONDS = 4 * 7 * 24 * 60 * 60;
 
 /** How long a push may take in all, however slowly APNs answers. */
 const DEADLINE_MS = 30_000;
@@ -41,26 +44,46 @@ export interface ApnsKeys {
   privateKey: CryptoKey;
 }
 
-/** Native push with this deployment's APNs key, or why it's off. */
-export type Apns = { on: true; keys: ApnsKeys } | { on: false; reason: string };
+/** The Ember that sends this deployment's pushes: its origin, and the key it gave this deployment. */
+export interface PushRelay {
+  url: string;
+  key: string;
+}
+
+/** Native push with this deployment's APNs key, or through a relay that has one, or why it's off. */
+export type Apns = { on: true; keys: ApnsKeys } | { on: true; relay: PushRelay } | { on: false; reason: string };
 
 /** The key last read, and the settings it was read from, so an isolate reads it and logs why push is off once. */
 let read: { from: string; apns: Promise<Apns> } | undefined;
 
 /**
  * Native push as the deployment's APNs settings allow it. Blank settings count as unset, which logs a
- * warning when any is missing and an error when the key doesn't read.
+ * warning when any is missing and an error when the key or the relay's address doesn't read. A
+ * deployment with none of its own APNs settings pushes through the relay it names, if it names one.
  */
 export function apns(env: Env): Promise<Apns> {
-  const settings = [env.APNS_KEY_ID, env.APNS_TEAM_ID, env.APNS_PRIVATE_KEY, env.APNS_TOPIC].map((value) => value?.trim() || undefined);
+  const settings = [env.APNS_KEY_ID, env.APNS_TEAM_ID, env.APNS_PRIVATE_KEY, env.APNS_TOPIC, env.APNS_RELAY_URL, env.APNS_RELAY_KEY].map((value) => value?.trim() || undefined);
   const from = JSON.stringify(settings);
-  if (read?.from !== from) read = { from, apns: readKey(settings).then(logged) };
+  if (read?.from !== from) read = { from, apns: readSettings(settings).then(logged) };
   return read.apns;
 }
 
 function logged(apns: Apns): Apns {
-  if (!apns.on) (apns.reason === APNS_SETTINGS_MISSING ? console.warn : console.error)(`APNs push is off: ${apns.reason}`);
+  if (!apns.on) (apns.reason === APNS_SETTINGS_MISSING || apns.reason === APNS_RELAY_SETTINGS_MISSING ? console.warn : console.error)(`APNs push is off: ${apns.reason}`);
   return apns;
+}
+
+function readSettings([keyId, teamId, pem, topic, relayUrl, relayKey]: Array<string | undefined>): Promise<Apns> {
+  const own = [keyId, teamId, pem, topic];
+  const relayed = relayUrl !== undefined || relayKey !== undefined;
+  return own.every((value) => value === undefined) && relayed ? Promise.resolve(readRelay(relayUrl, relayKey)) : readKey(own);
+}
+
+function readRelay(address: string | undefined, key: string | undefined): Apns {
+  if (address === undefined || key === undefined) return { on: false, reason: APNS_RELAY_SETTINGS_MISSING };
+  const url = URL.canParse(address) ? new URL(address) : null;
+  if (url?.protocol !== "https:") return { on: false, reason: INVALID_APNS_RELAY_URL };
+  return { on: true, relay: { url: url.origin, key } };
 }
 
 async function readKey([keyId, teamId, pem, topic]: Array<string | undefined>): Promise<Apns> {
@@ -141,13 +164,14 @@ export async function sendDevicePushes(env: Env, pushes: Array<MessagePush | Inv
   const deliveries = pushes.flatMap((pushed) => {
     const expiration = now + ("ttl" in pushed ? pushed.ttl : MESSAGE_TTL_SECONDS);
     // A room on code from before devices were pushed to, as it may be for some minutes after an update, names none.
-    return (pushed.devices ?? []).map((device) => ({ json: apnsBody(pushed.payload, pushed.about, device.origin), device, expiration, collapseId: pushed.about?.messageId }));
+    return (pushed.devices ?? []).map((device) => ({ payload: pushed.payload, about: pushed.about, device, expiration }));
   });
   const gone: number[] = [];
-  await eachAtMost(deliveries, PUSHES_AT_ONCE, async ({ json, device, expiration, collapseId }) => {
+  await eachAtMost(deliveries, PUSHES_AT_ONCE, async (delivery) => {
+    const { device } = delivery;
     if (!(await mayPush(pushable, device.deviceId))) return;
     try {
-      await deliver(json, device, expiration, collapseId, service.keys, send);
+      await deliver(delivery, service, send);
     } catch (error) {
       if (!(error instanceof ApnsFailure)) throw error;
       if (error.gone) gone.push(device.deviceId);
@@ -164,7 +188,7 @@ export async function sendDevicePushes(env: Env, pushes: Array<MessagePush | Inv
 export async function sendTestDevicePush(env: Env, payload: PushPayload, device: DeviceDelivery, send: typeof fetch = fetch): Promise<void> {
   const service = await apns(env);
   if (!service.on) throw new Error(`APNs push is off: ${service.reason}`);
-  await deliver(apnsBody(payload, undefined, device.origin), device, Math.floor(Date.now() / 1000) + MESSAGE_TTL_SECONDS, undefined, service.keys, send);
+  await deliver({ payload, about: undefined, device, expiration: Math.floor(Date.now() / 1000) + MESSAGE_TTL_SECONDS }, service, send);
 }
 
 /** Whether `pushable` says device `id` may still have pushes, which fails closed: no when it can't say, logging why. */
@@ -187,12 +211,62 @@ export class ApnsFailure extends Error {
   }
 }
 
+/** A push to one device: what it shows and is about, and until when APNs keeps it while the device is away, in seconds since the epoch. */
+export interface DevicePush {
+  payload: PushPayload;
+  about: PushAbout | undefined;
+  device: Pick<DeviceDelivery, "token" | "environment" | "origin">;
+  expiration: number;
+}
+
+/** Sends a push with the deployment's own APNs key, or through its relay. It throws an `ApnsFailure` if it fails. */
+const deliver = (push: DevicePush, service: Extract<Apns, { on: true }>, send: typeof fetch): Promise<void> =>
+  "keys" in service ? sendToApns(push, service.keys, send) : sendThroughRelay(push, service.relay, send);
+
 /**
- * Sends `json` to a device, at the host its token is for, for APNs to keep until `expiration` while the
- * device is away, replacing any push of its with the same `collapseId`. It throws an `ApnsFailure` if
- * it fails, sending once more with a new provider token when APNs says the one it carried has expired.
+ * Hands a push to the relay, with this deployment's key, for the relay to write and send to APNs. It
+ * throws an `ApnsFailure` if the relay doesn't send it, with the reason the relay gives, which is APNs's
+ * own where APNs refused it. Only the relay's 410, which it answers for a device APNs says is gone,
+ * forgets a device: a key or an origin the relay refuses doesn't.
  */
-async function deliver(json: string, device: DeviceDelivery, expiration: number, collapseId: string | undefined, keys: ApnsKeys, send: typeof fetch, retried = false): Promise<void> {
+async function sendThroughRelay({ payload, about, device, expiration }: DevicePush, relay: PushRelay, send: typeof fetch): Promise<void> {
+  const host = new URL(relay.url).host;
+  const pushed: RelayedPush = {
+    token: device.token,
+    environment: device.environment,
+    title: payload.title,
+    body: payload.body,
+    data: { origin: device.origin, path: payload.path, ...about },
+    expiration,
+  };
+  let response: Response;
+  try {
+    response = await send(`${relay.url}${PUSH_RELAY_PATH}`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${relay.key}`, "content-type": "application/json" },
+      body: JSON.stringify(pushed),
+      redirect: "manual",
+      signal: AbortSignal.timeout(DEADLINE_MS),
+    });
+  } catch (error) {
+    throw new ApnsFailure(`${error instanceof Error ? error.message : String(error)} relay: ${host}`, false);
+  }
+  if (response.status === 200) {
+    await response.body?.cancel();
+    return;
+  }
+  throw new ApnsFailure(`${await reasonOf(response)} relay: ${host}, status: ${response.status}`, response.status === 410);
+}
+
+/**
+ * Sends a push to a device, at the host its token is for, for APNs to keep until its expiration while
+ * the device is away, replacing any push of its for the same message. It throws an `ApnsFailure` if it
+ * fails, sending once more with a new provider token when APNs says the one it carried has expired.
+ */
+export async function sendToApns(push: DevicePush, keys: ApnsKeys, send: typeof fetch = fetch, retried = false): Promise<void> {
+  const { device, expiration } = push;
+  const json = apnsBody(push.payload, push.about, device.origin);
+  const collapseId = push.about?.messageId;
   const host = APNS_HOSTS[device.environment];
   const token = await providerToken(keys, Math.floor(Date.now() / 1000));
   let response: Response;
@@ -222,13 +296,13 @@ async function deliver(json: string, device: DeviceDelivery, expiration: number,
   const reason = await reasonOf(response);
   if (response.status === 403 && reason === "ExpiredProviderToken" && !retried) {
     forgetProviderToken(token);
-    return deliver(json, device, expiration, collapseId, keys, send, true);
+    return sendToApns(push, keys, send, true);
   }
   const gone = response.status === 410 || (response.status === 400 && (reason === "BadDeviceToken" || reason === "DeviceTokenNotForTopic"));
   throw new ApnsFailure(`${reason} host: ${host}, status: ${response.status}`, gone);
 }
 
-/** The reason APNs gives for refusing a push, in its JSON answer, or its status's text when it gives none. */
+/** The reason APNs, or the relay, gives for refusing a push, in its JSON answer, or its status's text when it gives none. */
 async function reasonOf(response: Response): Promise<string> {
   const text = await response.text();
   try {
