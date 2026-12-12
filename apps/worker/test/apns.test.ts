@@ -1,12 +1,14 @@
-import { env } from "cloudflare:workers";
+import { env, exports } from "cloudflare:workers";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fromBase64, urlsafeDecode64 } from "../src/encoding";
 import type { Env } from "../src/env";
 import {
   apns,
+  APNS_RELAY_SETTINGS_MISSING,
   APNS_SETTINGS_MISSING,
   apnsBody,
   INVALID_APNS_KEY,
+  INVALID_APNS_RELAY_URL,
   MAX_APNS_PAYLOAD_BYTES,
   PROVIDER_TOKEN_SECONDS,
   providerToken,
@@ -15,7 +17,9 @@ import {
   type ApnsKeys,
 } from "../src/push/apns";
 import { INVITATION_TTL_SECONDS, type PushPayload } from "../src/push/payload";
+import { RELAY_KEY_REFUSED, RELAY_OFF, relayPush } from "../src/push/relay";
 import type { DeviceDelivery, InvitationPush, MessagePush } from "../src/workspace-store";
+import { origin } from "./support";
 
 // A push to an ircX device as APNs takes it: signed with a provider token from the deployment's key,
 // sent to the host its token is for, and what APNs answers. device-tokens.test.ts checks who gets one.
@@ -27,7 +31,7 @@ const suite = env as unknown as Env;
 /** The suite's APNs keys. */
 async function keys(): Promise<ApnsKeys> {
   const service = await apns(suite);
-  if (!service.on) throw new Error(`APNs push is off: ${service.reason}`);
+  if (!service.on || !("keys" in service)) throw new Error("APNs push isn't on with the suite's key");
   return service.keys;
 }
 
@@ -230,5 +234,139 @@ describe("Sending to devices", () => {
   it("throws APNs's reason for a test push it refuses", async () => {
     const { send } = apnsStandIn(() => Response.json({ reason: "BadDeviceToken" }, { status: 400 }));
     await expect(sendTestDevicePush(suite, PAYLOAD, device(1), send)).rejects.toThrow("BadDeviceToken host: api.push.apple.com, status: 400");
+  });
+});
+
+// An Ember without the apps' APNs key, which pushes through one that has it: the suite's, as the relay.
+
+const RELAY_KEY = "5".repeat(64);
+const ORIGIN = "https://irc.example.com";
+/** The suite's Ember, relaying for the Ember at `ORIGIN`. */
+const relay = { ...suite, APNS_RELAY_KEYS: JSON.stringify({ [ORIGIN]: RELAY_KEY, "https://other.example.com": "6".repeat(64) }) } as Env;
+/** That Ember: no APNs key of its own, and the relay's address and its key. */
+const relayed = (key = RELAY_KEY) =>
+  ({ ...suite, APNS_KEY_ID: "", APNS_TEAM_ID: "", APNS_PRIVATE_KEY: "", APNS_TOPIC: "", APNS_RELAY_URL: "https://relay.example.com/", APNS_RELAY_KEY: key }) as Env;
+
+/** Stands in for the network between an Ember and its relay, which sends to `apnsSend`, and keeps what the relay was sent. */
+function relayStandIn(apnsSend: typeof fetch, relaying: Env = relay) {
+  const send = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => relayPush(new Request(String(input), init), relaying, apnsSend));
+  return { send: send as unknown as typeof fetch, sent: send.mock.calls as unknown as Array<[string, RequestInit]> };
+}
+
+describe("Pushing through a relay", () => {
+  it("is on with the relay's address and a key, for an Ember with no APNs settings of its own, which come first when it has any", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    expect(await apns(relayed())).toEqual({ on: true, relay: { url: "https://relay.example.com", key: RELAY_KEY } });
+    expect(await apns({ ...relayed(), APNS_RELAY_KEY: " " })).toEqual({ on: false, reason: APNS_RELAY_SETTINGS_MISSING });
+    expect(await apns({ ...relayed(), APNS_RELAY_URL: "http://relay.example.com" })).toEqual({ on: false, reason: INVALID_APNS_RELAY_URL });
+    expect(await apns({ ...relayed(), APNS_RELAY_URL: "relay.example.com" })).toEqual({ on: false, reason: INVALID_APNS_RELAY_URL });
+    expect(await apns({ ...suite, APNS_RELAY_URL: "https://relay.example.com", APNS_RELAY_KEY: RELAY_KEY })).toHaveProperty("keys");
+    expect(await apns({ ...relayed(), APNS_TOPIC: "ai.dxnd.ircX" })).toEqual({ on: false, reason: APNS_SETTINGS_MISSING });
+  });
+
+  it("hands each push to the relay with its key, which sends it to APNs as its own, signed with the relay's key for the relay's topic", async () => {
+    vi.useFakeTimers({ now: new Date("2026-11-19T12:00:00Z"), toFake: ["Date"] });
+    const apple = apnsStandIn();
+    const { send, sent } = relayStandIn(apple.send);
+    expect(await sendDevicePushes(relayed(), [messagePush(device(1), device(2, "development"))], always, send)).toEqual([]);
+    const [[url, init]] = sent as [[string, RequestInit]];
+    expect(url).toBe("https://relay.example.com/push-relay");
+    expect(headersOf(init)).toEqual({ authorization: `Bearer ${RELAY_KEY}`, "content-type": "application/json" });
+    expect(JSON.parse(init.body as string)).toEqual({
+      token: device(1).token,
+      environment: "production",
+      title: PAYLOAD.title,
+      body: PAYLOAD.body,
+      data: { origin: ORIGIN, path: PAYLOAD.path, ...messagePush().about },
+      expiration: Date.parse("2026-11-19T12:00:00Z") / 1000 + 28 * 24 * 60 * 60,
+    });
+    expect(apple.sent.map(([to]) => to)).toEqual([`https://api.push.apple.com/3/device/${device(1).token}`, `https://api.sandbox.push.apple.com/3/device/${device(2).token}`]);
+    const [[, pushed]] = apple.sent as [[string, RequestInit]];
+    const { authorization, ...headers } = headersOf(pushed);
+    expect(headers).toEqual({
+      "apns-topic": "ai.dxnd.ircX",
+      "apns-push-type": "alert",
+      "apns-priority": "10",
+      "apns-expiration": String(Date.parse("2026-11-19T12:00:00Z") / 1000 + 28 * 24 * 60 * 60),
+      "apns-collapse-id": messagePush().about!.messageId,
+      "content-type": "application/json",
+    });
+    expect((await read(authorization!.replace(/^bearer /, ""))).signed).toBe(true);
+    expect(JSON.parse(pushed.body as string)).toEqual(JSON.parse(apnsBody(PAYLOAD, messagePush().about, ORIGIN)));
+    vi.useRealTimers();
+  });
+
+  it("has APNs keep a relayed push no longer than the relay keeps its own, and an invitation's a minute", async () => {
+    vi.useFakeTimers({ now: new Date("2026-11-19T12:00:00Z"), toFake: ["Date"] });
+    const now = Date.parse("2026-11-19T12:00:00Z") / 1000;
+    const apple = apnsStandIn();
+    const invitation: InvitationPush = { ...messagePush(device(1)), ttl: INVITATION_TTL_SECONDS };
+    await sendDevicePushes(relayed(), [invitation], always, relayStandIn(apple.send).send);
+    const body = { token: device(1).token, environment: "production", title: "Designers", body: "Hi", data: { origin: ORIGIN, path: "/" }, expiration: now + 10 * 365 * 24 * 60 * 60 };
+    const answer = await relayPush(new Request("https://relay.example.com/push-relay", { method: "POST", headers: { Authorization: `Bearer ${RELAY_KEY}` }, body: JSON.stringify(body) }), relay, apple.send);
+    expect(answer.status).toBe(200);
+    expect(apple.sent.map(([, init]) => headersOf(init)["apns-expiration"])).toEqual([String(now + INVITATION_TTL_SECONDS), String(now + 28 * 24 * 60 * 60)]);
+    vi.useRealTimers();
+  });
+
+  it("forgets the devices the relay says APNs says are gone, and logs APNs's reason for any other it refuses", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const answers: Record<string, () => Response> = {
+      [device(1).token]: () => Response.json({ reason: "Unregistered", timestamp: 1 }, { status: 410 }),
+      [device(2).token]: () => Response.json({ reason: "BadDeviceToken" }, { status: 400 }),
+      [device(3).token]: () => Response.json({ reason: "TooManyRequests" }, { status: 429 }),
+    };
+    const apple = apnsStandIn((url) => answers[url.split("/").at(-1)!]!());
+    const gone = await sendDevicePushes(relayed(), [messagePush(device(1), device(2), device(3))], always, relayStandIn(apple.send).send);
+    expect(gone.sort()).toEqual([1, 2]);
+    expect(errors).toHaveBeenCalledWith("Error in APNs delivery: TooManyRequests host: api.push.apple.com, status: 429 relay: relay.example.com, status: 502");
+    await expect(sendTestDevicePush(relayed(), PAYLOAD, device(2), relayStandIn(apple.send).send)).rejects.toThrow("BadDeviceToken host: api.push.apple.com, status: 400 relay: relay.example.com, status: 410");
+  });
+
+  it("sends nothing for a key that isn't the one given to the origin a push names, and forgets no device over it", async () => {
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const apple = apnsStandIn();
+    const refused = `Error in APNs delivery: ${RELAY_KEY_REFUSED} relay: relay.example.com, status: 401`;
+    // Another Ember's key, though the relay knows it, and a key it never gave.
+    for (const key of ["6".repeat(64), "7".repeat(64)]) {
+      expect(await sendDevicePushes(relayed(key), [messagePush(device(1))], always, relayStandIn(apple.send).send)).toEqual([]);
+      expect(errors).toHaveBeenLastCalledWith(refused);
+    }
+    // An origin the relay gave no key, as a device that knows the Ember by another address names.
+    const elsewhere = { ...device(1), origin: "https://elsewhere.example.com" };
+    expect(await sendDevicePushes(relayed(), [messagePush(elsewhere)], always, relayStandIn(apple.send).send)).toEqual([]);
+    expect(errors).toHaveBeenLastCalledWith(refused);
+    expect(apple.sent).toEqual([]);
+  });
+
+  it("relays nothing without keys to relay for, or without an APNs key of its own, and refuses what doesn't parse", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const apple = apnsStandIn();
+    const body = { token: device(1).token, environment: "production", title: "Designers", body: "Hi", data: { origin: ORIGIN, path: "/rooms/designers" }, expiration: 1 };
+    const post = (relaying: Env, sent: unknown = body) =>
+      relayPush(new Request("https://relay.example.com/push-relay", { method: "POST", headers: { Authorization: `Bearer ${RELAY_KEY}` }, body: JSON.stringify(sent) }), relaying, apple.send);
+    const answered = async (response: Response) => [response.status, await response.json()];
+    expect(await answered(await post(suite))).toEqual([404, { reason: RELAY_OFF }]);
+    expect(await answered(await post({ ...relay, APNS_RELAY_KEYS: "[]" }))).toEqual([404, { reason: RELAY_OFF }]);
+    expect(await answered(await post({ ...relay, APNS_RELAY_KEYS: "{" }))).toEqual([404, { reason: RELAY_OFF }]);
+    // A key shorter than a token, and an origin the apps wouldn't write, which no push would name.
+    for (const keys of [{ [ORIGIN]: "short" }, { [ORIGIN]: RELAY_KEY, "https://Chat.example.com": RELAY_KEY }, { [ORIGIN]: RELAY_KEY, "https://chat.example.com/": RELAY_KEY }]) {
+      expect(await answered(await post({ ...relay, APNS_RELAY_KEYS: JSON.stringify(keys) }))).toEqual([404, { reason: RELAY_OFF }]);
+    }
+    expect(await answered(await post({ ...relay, APNS_KEY_ID: "" }))).toEqual([404, { reason: RELAY_OFF }]);
+    // An Ember that pushes through a relay itself relays for nobody.
+    expect(await answered(await post({ ...relayed(), APNS_RELAY_KEYS: relay.APNS_RELAY_KEYS }))).toEqual([404, { reason: RELAY_OFF }]);
+    for (const wrong of [null, { ...body, token: "abc" }, { ...body, environment: "staging" }, { ...body, title: 1 }, { ...body, data: { ...body.data, origin: "irc.example.com" } }, { ...body, data: { ...body.data, path: "rooms" } }, { ...body, data: { ...body.data, messageId: "m1" } }, { ...body, expiration: 1.5 }]) {
+      expect((await post(relay, wrong)).status).toBe(422);
+    }
+    expect(apple.sent).toEqual([]);
+    expect((await post(relay)).status).toBe(200);
+  });
+
+  it("answers at its own address, outside the API, a request that comes from no page and carries no session", async () => {
+    const response = await exports.default.fetch(`${origin}/push-relay`, { method: "POST", headers: { Authorization: `Bearer ${RELAY_KEY}` }, body: "{}" });
+    expect([response.status, await response.json()]).toEqual([404, { reason: RELAY_OFF }]);
   });
 });

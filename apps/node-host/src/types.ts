@@ -617,6 +617,9 @@ export interface NodeHostEnv {
   APNS_TEAM_ID?: string;
   APNS_PRIVATE_KEY?: string;
   APNS_TOPIC?: string;
+  APNS_RELAY_URL?: string;
+  APNS_RELAY_KEY?: string;
+  APNS_RELAY_KEYS?: string;
   APP_VERSION?: string;
   GIT_REVISION?: string;
   GITHUB_REPOSITORY?: string;

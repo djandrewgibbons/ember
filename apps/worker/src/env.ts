@@ -183,6 +183,20 @@ export interface Env {
   APNS_PRIVATE_KEY?: string;
   /** The ircX apps' bundle id, which APNs pushes are for. */
   APNS_TOPIC?: string;
+  /**
+   * The address of an Ember that holds the apps' APNs key and relays pushes (`/push-relay`), for a
+   * deployment that has no APNs key of its own: with APNS_RELAY_KEY, native push is on through it. It's
+   * an https address, and a deployment with any APNs setting of its own never uses it.
+   */
+  APNS_RELAY_URL?: string;
+  /** The key the relay gave this deployment, for the address the ircX apps know it by. */
+  APNS_RELAY_KEY?: string;
+  /**
+   * The Embers this deployment relays pushes for, with its own APNs key: a JSON object from each one's
+   * origin, as the ircX apps know it, in lower case, to the key it was given
+   * (`{"https://chat.example.com":"<openssl rand -hex 32>"}`). Unset, it relays for none.
+   */
+  APNS_RELAY_KEYS?: string;
   /** What to call this deployment's version. */
   APP_VERSION?: string;
   /** The commit deployed, which stands in for the version when APP_VERSION isn't set. */
